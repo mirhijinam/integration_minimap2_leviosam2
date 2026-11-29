@@ -8,6 +8,15 @@ PROG=		minimap2
 PROG_EXTRA=	sdust minimap2-lite
 LIBS=		-lm -lz -lpthread -lhts
 
+# htslib из homebrew для clang.
+ifeq ($(shell uname -s),Darwin)
+	BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
+	ifneq ($(wildcard $(BREW_PREFIX)/include/htslib/hts.h),)
+		INCLUDES += -I$(BREW_PREFIX)/include
+		LIBS += -L$(BREW_PREFIX)/lib
+	endif
+endif
+
 ifneq ($(aarch64),)
 	arm_neon=1
 endif
