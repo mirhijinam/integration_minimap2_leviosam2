@@ -418,53 +418,7 @@ static void mm_set_inv_mapq(void *km, int n_regs, mm_reg1_t *regs)
 	kfree(km, aux);
 }
 
-int genome_and_contig_exist(char **arr) {
-	//
-	// the chromosome name pattern: chr[1..22] | chr[1..22]_*
-	//
-	fprintf(stderr, "debug: genome_and_contig_exist\n");
-
-	if (!arr) {
-		fprintf(stderr, "debug: ---arr is NULL\n");
-		return 0;
-	}
-	
-	int chr_found[22] = { 0 };
-	int chr_contig_found[22] = { 0 };
-	int i = 0;
-	int n;
-
-	for (i = 0; arr[i] != NULL; i++) {
-		for (n = 1; n <= 22; n++) {
-			char chr[50];
-			sprintf(chr, "chr%d", n);
-
-			if (strcmp(arr[i], chr) == 0) {
-				chr_found[n - 1] = 1;
-				fprintf(stderr, "debug: ---found chromosome %d\n", n);
-			}
-			else if (strncmp(arr[i], chr, strlen(chr)) == 0 && arr[i][strlen(chr)] == '_') {
-				if (strlen(arr[i]) > strlen(chr) + 1) {
-					chr_contig_found[n - 1] = 1;
-					fprintf(stderr, "debug: ---found contig for chromosome %d\n", n);
-				}
-			}
-		}
-	}
-
-	for (i = 0; i < 22; i++) {
-		if (chr_found[i] && chr_contig_found[i]) {
-			return 1;
-		}
-	}
-
-	fprintf(stderr, "debug: ---no matching chromosome and contig found\n");
-	return 0;
-}
-
-
-
-void mm_set_mapq2(void *km, int n_regs, mm_reg1_t *regs, int min_chain_sc, int match_sc, int rep_len, int is_sr, int is_splice,char **chromosome_names)
+void mm_set_mapq2(void *km, int n_regs, mm_reg1_t *regs, int min_chain_sc, int match_sc, int rep_len, int is_sr, int is_splice)
 {
 	static const float q_coef = 40.0f;
 	int64_t sum_sc = 0;

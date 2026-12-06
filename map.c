@@ -224,112 +224,110 @@ static mm_reg1_t *align_regs(const mm_mapopt_t *opt, const mm_idx_t *mi, void *k
 	return regs;
 }
 
-// collecting unique chromosome names found for the current read
-char **collect_seed_chromosome_names(const mm_idx_t *mi, int n_a, mm_reg1_t *regs)
+static inline int is_contig_name(const char *name)
 {
-    if (mi == NULL || regs == NULL || n_a <= 0) return NULL;
-
-    char **chromosome_names = (char**)calloc((size_t)n_a, sizeof(char*));
-    if (!chromosome_names) return NULL;
-
-    const char *best_alignment = mi->seq[regs[0].rid].name;
-    const int best_has_contig = (best_alignment && strstr(best_alignment, "contig") != NULL);
-
-    /* Compute the first token (up to '_') length of best only once */
-    size_t best_token_len = 0;
-    if (best_has_contig && best_alignment) {
-        best_token_len = strcspn(best_alignment, "_");
-    }
-
-    int chr_marked = 0;
-
-    for (int i = 1; i < n_a; ++i) {
-        const char *curr_name = mi->seq[regs[i].rid].name;
-        if (!curr_name) curr_name = "";
-
-        int mark_delete = 0;
-
-        /* Rule 1: if current name contains "contig" -> delete */
-        if (strstr(curr_name, "contig") != NULL) {
-            mark_delete = 1;
-        }
-
-        /* Rule 2: if best contains "contig" and first tokens match -> delete */
-        if (!chr_marked && !mark_delete && best_has_contig) {
-            size_t curr_token_len = strcspn(curr_name, "_");
-            if (curr_token_len == best_token_len &&
-                strncmp(curr_name, best_alignment, best_token_len) == 0) {
-                mark_delete = 1;
-				chr_marked = 1;
-            }
-        }
-
-        /* Allocate and copy name, optionally appending " delete" */
-        static const char *DELETE_SUFFIX = "_delete";
-        size_t base_len = strlen(curr_name);
-        size_t add_len  = mark_delete ? strlen(DELETE_SUFFIX) : 0;
-        char *out = (char*)malloc(base_len + add_len + 1);
-        if (!out) {
-            /* best-effort cleanup on allocation failure */
-            for (int j = 0; j < i; ++j) free(chromosome_names[j]);
-            free(chromosome_names);
-            return NULL;
-        }
-
-        memcpy(out, curr_name, base_len);
-        if (mark_delete) memcpy(out + base_len, DELETE_SUFFIX, add_len);
-        out[base_len + add_len] = '\0';
-
-        chromosome_names[i] = out;
-    }
-
-    return chromosome_names;
+	return strstr(name, "contig") != 0;
 }
 
-
-void free_chromosome_names(char **names, int n)
+/* Совпадают первые токены до '_': chr1 и chr1_contig_100 относятся к одной хромосоме. */
+static int same_first_token(const char *a, const char *b)
 {
-    if (!names) return;
-    for (int i = 0; i < n; ++i) {
-        free(names[i]);
-    }
-    free(names);
+	size_t la = strcspn(a, "_"), lb = strcspn(b, "_");
+	return la == lb && strncmp(a, b, la) == 0;
 }
 
-typedef struct {
-    char *name;           // chromosome name
-    uint32_t len;         // chromosome length
-    int32_t rid;          // chromosome id
-    int32_t n_hits;       // number of hits to the current chromosome
-    int32_t start_pos;    // start position of the first hit
-    int32_t end_pos;      // end position of the last hit
-} chromosome_info_t;
-
-// delete second alignment (to improve mapq)
-mm_reg1_t* remove_second_suboptimal_alignment(mm_reg1_t *regs, int *num_regs, int z) {
-	if (!regs || *num_regs < 2) {
-        return regs;
-    }
-
-	if (regs[z].p) {
-        free(regs[z].p);
-    }
-	int i;
-	for (i = z; i < *num_regs - 1; i++) {
-		regs[i] = regs[i + 1];
+/*
+ * Размечает ложных конкурентов contig↔chr относительно regs[0]:
+ * удаляются остальные контиги и, если лучший хит на контиге,
+ * самый сильный хит на его хромосому.
+ */
+static int mark_contig_competitors(const mm_idx_t *mi, int n, const mm_reg1_t *regs, uint8_t *del)
+{
+	int i, n_del = 0, chr_marked = 0;
+	const char *best;
+	memset(del, 0, n);
+	best = mi->seq[regs[0].rid].name;
+	for (i = 1; i < n; ++i) {
+		const char *name = mi->seq[regs[i].rid].name;
+		if (is_contig_name(name)) {
+			del[i] = 1, ++n_del;
+		} else if (!chr_marked && is_contig_name(best) && same_first_token(name, best)) {
+			del[i] = 1, ++n_del, chr_marked = 1;
+		}
 	}
-
-	(*num_regs)--;
-
-	regs = (mm_reg1_t*)realloc(regs, (*num_regs) * sizeof(*regs));
-
-    return regs;
+	return n_del;
 }
 
-void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const char **seqs, int *n_regs, mm_reg1_t **regs, mm_tbuf_t *b, const mm_mapopt_t *opt, const char *qname)
+static int compact_regs(int n, mm_reg1_t *regs, const uint8_t *del)
 {
-	int i, j, rep_len, qlen_sum, n_regs0, n_mini_pos;
-	int max_chain_gap_qry, max_chain_gap_ref, is_splice = !!(opt->flag & MM_F_SPLICE), is_sr = !!(opt->flag & MM_F_SR), is_sr_rna = !!(opt->flag & MM_F_SR_RNA);
+	int i, k;
+	for (i = k = 0; i < n; ++i) {
+		if (del[i]) free(regs[i].p);
+		else regs[k++] = regs[i];
+	}
+	return k;
+}
+
+/* mm_set_parent() только накапливает dp_max2, subsc и n_sub, поэтому их обнуляют заранее, как в merge_hits(). */
+static void recompute_sub_stats(void *km, const mm_mapopt_t *opt, int n, mm_reg1_t *regs)
+{
+	int i;
+	for (i = 0; i < n; ++i) {
+		if (regs[i].p) regs[i].p->dp_max2 = 0;
+		regs[i].subsc = 0, regs[i].n_sub = 0;
+	}
+	if (opt->flag & MM_F_ALL_CHAINS) {
+		mm_sync_regs(km, n, regs);
+		return;
+	}
+	mm_set_parent(km, opt->mask_level, opt->mask_len, n, regs, opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop);
+	mm_set_sam_pri(n, regs);
+}
+
+static void drop_contig_competitors(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int *n_regs, mm_reg1_t *regs)
+{
+	int n = *n_regs;
+	uint8_t *del;
+	if (n <= 1) return;
+	del = (uint8_t*)kmalloc(km, n);
+	if (mark_contig_competitors(mi, n, regs, del) > 0) {
+		*n_regs = compact_regs(n, regs, del);
+		recompute_sub_stats(km, opt, *n_regs, regs);
+	}
+	kfree(km, del);
+}
+
+/*
+ * Перед mm_pair сохраняем хиты на контигах и хромосомах: паре может
+ * понадобиться хромосомный хит, если второй конец выходит за контиг.
+ * Для независимых выравниваний filter включает фильтрацию до расчёта MAPQ.
+ * При --split-prefix фильтруем один раз после объединения частей.
+ */
+static void finish_segments(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int n_segs, int *n_regs, mm_reg1_t **regs, const int *rep_len, int filter)
+{
+	int i;
+	if (filter && !(n_segs == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR))) {
+		for (i = 0; i < n_segs; ++i)
+			drop_contig_competitors(km, opt, mi, &n_regs[i], regs[i]);
+	}
+	for (i = 0; i < n_segs; ++i)
+		mm_set_mapq2(km, n_regs[i], regs[i], opt->min_chain_score, opt->a, rep_len[i], !!(opt->flag & (MM_F_SR|MM_F_SR_RNA)), !!(opt->flag & MM_F_SPLICE));
+}
+
+/*
+ * Строит выравнивания рида или пары. Аргумент finish решает, завершать ли их здесь.
+ *
+ * - 1 ставит обычный вызов из mm_map_frag: single-end и обычная пара.
+ *   Функция сама убирает лишние хиты, считает MAPQ и спаривает.
+ *   При --split-prefix эти шаги пропускаются до склейки частей.
+ * - 0 ставит только --pairing=weak. mm_map_frag вызывает функцию дважды,
+ *   по разу на мейта. mm_map_frag считает MAPQ и вызывает mm_pair,
+ *   когда готовы оба списка хитов.
+ */
+static void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const char **seqs, int *n_regs, mm_reg1_t **regs, mm_tbuf_t *b, const mm_mapopt_t *opt, const char *qname, int finish)
+{
+	int i, j, rep_len, qlen_sum, n_regs0, n_mini_pos, seg_rep_len[MM_MAX_SEG];
+	int max_chain_gap_qry, max_chain_gap_ref, is_splice = !!(opt->flag & MM_F_SPLICE), is_sr = !!(opt->flag & MM_F_SR);
 	uint32_t hash;
 	int64_t n_a;
 	uint64_t *u, *mini_pos;
@@ -437,48 +435,11 @@ void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const ch
 		n_regs0 = mm_filter_strand_retained(n_regs0, regs0);
 	}
 
-	char **chrs_to_drop;
-
 	if (n_segs == 1) { // uni-segment
 		regs0 = align_regs(opt, mi, b->km, qlens[0], seqs[0], &n_regs0, regs0, a);
 		regs0 = (mm_reg1_t*)realloc(regs0, sizeof(*regs0) * n_regs0);
-
-		chrs_to_drop = collect_seed_chromosome_names(mi, n_regs0, regs0);
-
-		mm_reg1_t r;
-		if (n_regs0 > 0)
-			r = regs0[0];
-
-		int z;
-		char* delete_name = "delete";
-		for (z = n_regs0 - 1; z > 0; z--) {
-			r = regs0[z];
-			if (chrs_to_drop != NULL && chrs_to_drop[z] != NULL && strstr(chrs_to_drop[z], delete_name) != NULL) {
-				regs0 = remove_second_suboptimal_alignment(regs0, &n_regs0, z);
-
-				regs0[0].n_sub = n_regs0 - 1;
-			}
-		}
-
-		int max_dpmax2 = 0;
-		int max_score = 0;
-		for (z = 1; z < n_regs0; z++) {
-			regs0[z].id = z;
-			if (regs0[z].p->dp_score > max_dpmax2) {
-				max_dpmax2 = regs0[z].p->dp_score;
-			}
-			if (regs0[z].score > max_score) {
-				max_score = regs0[z].score;
-			}
-		}
-
-		if (n_regs0 > 0) {
-			if (regs0[0].p != NULL)
-				regs0[0].p->dp_max2 = max_dpmax2;
-			regs0[0].subsc = max_score;
-		}
-
-		mm_set_mapq2(b->km, n_regs0, regs0, opt->min_chain_score, opt->a, rep_len, is_sr || is_sr_rna, is_splice, chrs_to_drop);
+		// Для --split-prefix фильтруем один раз после объединения всех частей.
+		if (finish) finish_segments(b->km, opt, mi, 1, &n_regs0, &regs0, &rep_len, !opt->split_prefix);
 		n_regs[0] = n_regs0, regs[0] = regs0;
 	} else { // multi-segment
 		mm_seg_t *seg;
@@ -486,34 +447,14 @@ void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const ch
 		for (i = 0; i < n_segs; ++i) {
 			mm_set_parent(b->km, opt->mask_level, opt->mask_len, n_regs[i], regs[i], opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop); // update mm_reg1_t::parent
 			regs[i] = align_regs(opt, mi, b->km, qlens[i], seqs[i], &n_regs[i], regs[i], seg[i].a);
-			chrs_to_drop = collect_seed_chromosome_names(mi, n_regs0, regs0);
-
-
-			mm_reg1_t r;
-			if (n_regs0 > 0)
-				r = regs0[0];
-
-			int z;
-		    char* delete_name = "delete";
-			for (z = n_regs0 - 1; z > 0; z--) {
-				r = regs0[z];
-				if (chrs_to_drop != NULL && chrs_to_drop[z] != NULL && strstr(chrs_to_drop[z], delete_name) != NULL) {
-					regs0 = remove_second_suboptimal_alignment(regs0, &n_regs0, z);
-
-					regs0[0].n_sub = n_regs0 - 1;
-				}
-			}
-
-			mm_set_mapq2(b->km, n_regs[i], regs[i], opt->min_chain_score, opt->a, rep_len, is_sr || is_sr_rna, is_splice, chrs_to_drop);
-
+			seg_rep_len[i] = rep_len;
 		}
 		free(regs0);
 		mm_seg_free(b->km, n_segs, seg);
-		if (n_segs == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR))
+		if (finish) finish_segments(b->km, opt, mi, n_segs, n_regs, regs, seg_rep_len, !opt->split_prefix);
+		if (finish && !opt->split_prefix && n_segs == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR))
 			mm_pair(b->km, max_chain_gap_ref, opt->pe_bonus, opt->a * 2 + opt->b, opt->a, qlens, n_regs, regs); // pairing
 	}
-
-	free_chromosome_names(chrs_to_drop, n_regs0);
 
 	kfree(b->km, mv.a);
 	kfree(b->km, a);
@@ -541,12 +482,16 @@ void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const ch
 void mm_map_frag(const mm_idx_t *mi, int n_segs, const int *qlens, const char **seqs, int *n_regs, mm_reg1_t **regs, mm_tbuf_t *b, const mm_mapopt_t *opt, const char *qname)
 {
 	if ((opt->flag & MM_F_WEAK_PAIRING) && n_segs == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR)) {
-		int i;
-		for (i = 0; i < n_segs; ++i)
-			mm_map_frag_core(mi, 1, &qlens[i], &seqs[i], &n_regs[i], &regs[i], b, opt, qname);
-		mm_pair(b->km, opt->max_gap_ref, opt->pe_bonus, opt->a * 2 + opt->b, opt->a, qlens, n_regs, regs);
+		int i, rep_len[2];
+		for (i = 0; i < n_segs; ++i) {
+			mm_map_frag_core(mi, 1, &qlens[i], &seqs[i], &n_regs[i], &regs[i], b, opt, qname, 0);
+			rep_len[i] = b->rep_len;
+		}
+		finish_segments(b->km, opt, mi, n_segs, n_regs, regs, rep_len, !opt->split_prefix);
+		if (!opt->split_prefix)
+			mm_pair(b->km, opt->max_gap_ref, opt->pe_bonus, opt->a * 2 + opt->b, opt->a, qlens, n_regs, regs);
 	} else {
-		mm_map_frag_core(mi, n_segs, qlens, seqs, n_regs, regs, b, opt, qname);
+		mm_map_frag_core(mi, n_segs, qlens, seqs, n_regs, regs, b, opt, qname, 1);
 	}
 }
 
@@ -583,6 +528,29 @@ typedef struct {
 	mm_tbuf_t **buf;
 } step_t;
 
+/*
+ * Возвращает qs/qe, rev и trans_strand на исходную цепь после переворота
+ * по pe_ori. В обычном пути это прежний код worker_for.
+ * Вызовы вокруг mm_pair в merge_hits нужны для --split-prefix: к склейке
+ * частей цепи уже исходные, а mm_pair ждёт ориентацию pe_ori, поэтому её
+ * на время спаривания восстанавливают.
+ */
+static void flip_query_strand(int qlen, int n_regs, mm_reg1_t *regs)
+{
+	int i;
+	for (i = 0; i < n_regs; ++i) {
+		mm_reg1_t *r = &regs[i];
+		int qs = r->qs;
+		r->qs = qlen - r->qe;
+		r->qe = qlen - qs;
+		r->rev = !r->rev;
+		if (r->p) {
+			if (r->p->trans_strand == 1) r->p->trans_strand = 2;
+			else if (r->p->trans_strand == 2) r->p->trans_strand = 1;
+		}
+	}
+}
+
 static void worker_for(void *_data, long i, int tid) // kt_for() callback
 {
     step_t *s = (step_t*)_data;
@@ -616,19 +584,8 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
 	}
 	for (j = 0; j < s->n_seg[i]; ++j) // flip the query strand and coordinate to the original read strand
 		if (s->n_seg[i] == 2 && ((j == 0 && (pe_ori>>1&1)) || (j == 1 && (pe_ori&1)))) {
-			int k, t;
 			mm_revcomp_bseq(&s->seq[off + j]);
-			for (k = 0; k < s->n_reg[off + j]; ++k) {
-				mm_reg1_t *r = &s->reg[off + j][k];
-				t = r->qs;
-				r->qs = qlens[j] - r->qe;
-				r->qe = qlens[j] - t;
-				r->rev = !r->rev;
-				if (r->p) {
-					if (r->p->trans_strand == 1) r->p->trans_strand = 2;
-					else if (r->p->trans_strand == 2) r->p->trans_strand = 1;
-				}
-			}
+			flip_query_strand(qlens[j], s->n_reg[off + j], s->reg[off + j]);
 		}
 	if (mm_dbg_flag & MM_DBG_PRINT_QNAME)
 		fprintf(stderr, "QT\t%s\t%d\t%.6f\n", s->seq[off].name, tid, realtime() - t);
@@ -636,7 +593,7 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
 
 static void merge_hits(step_t *s)
 {
-	int f, i, k0, k, max_seg = 0, *n_reg_part, *rep_len_part, *frag_gap_part, *qlens;
+	int f, i, k0, k, max_seg = 0, *n_reg_part, *rep_len_part, *frag_gap_part, *qlens, *seg_rep_len;
 	void *km;
 	FILE **fp = s->p->fp_parts;
 	const mm_mapopt_t *opt = s->p->opt;
@@ -644,8 +601,9 @@ static void merge_hits(step_t *s)
 	km = km_init();
 	for (f = 0; f < s->n_frag; ++f)
 		max_seg = max_seg > s->n_seg[f]? max_seg : s->n_seg[f];
-	qlens = CALLOC(int, max_seg + s->p->n_parts * 3);
-	n_reg_part = qlens + max_seg;
+	qlens = CALLOC(int, max_seg * 2 + s->p->n_parts * 3);
+	seg_rep_len = qlens + max_seg;
+	n_reg_part = seg_rep_len + max_seg;
 	rep_len_part = n_reg_part + s->p->n_parts;
 	frag_gap_part = rep_len_part + s->p->n_parts;
 	for (f = 0, k = k0 = 0; f < s->n_frag; ++f) {
@@ -690,12 +648,21 @@ static void merge_hits(step_t *s)
 				mm_select_sub(km, opt->pri_ratio, s->p->mi->k*2, opt->best_n, 0, opt->max_gap * 0.8, &s->n_reg[k], s->reg[k]);
 				mm_set_sam_pri(s->n_reg[k], s->reg[k]);
 			}
-			s->reg[k] = remove_second_suboptimal_alignment(s->reg[k], &(s->n_reg[k]), k);
-
-			mm_set_mapq2(km, s->n_reg[k], s->reg[k], opt->min_chain_score, opt->a, rep_len, !!(opt->flag & (MM_F_SR|MM_F_SR_RNA)), !!(opt->flag & MM_F_SPLICE), NULL);
+			seg_rep_len[i] = rep_len;
 		}
-		if (s->n_seg[f] == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR))
+		finish_segments(km, opt, s->p->mi, s->n_seg[f], &s->n_reg[k0], &s->reg[k0], seg_rep_len, 1);
+		if (s->n_seg[f] == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR)) {
+			int j;
+			/* В tmp регионы уже возвращены на исходные strands; mm_pair
+			 * ожидает ту же нормализацию pe_ori, что и обычный путь. */
+			for (j = 0; j < 2; ++j)
+				if ((opt->pe_ori >> (1 - j)) & 1)
+					flip_query_strand(qlens[j], s->n_reg[k0+j], s->reg[k0+j]);
 			mm_pair(km, frag_gap_part[0], opt->pe_bonus, opt->a * 2 + opt->b, opt->a, qlens, &s->n_reg[k0], &s->reg[k0]);
+			for (j = 0; j < 2; ++j)
+				if ((opt->pe_ori >> (1 - j)) & 1)
+					flip_query_strand(qlens[j], s->n_reg[k0+j], s->reg[k0+j]);
+		}
 	}
 	free(qlens);
 	km_destroy(km);

@@ -18,6 +18,11 @@ jobs:
     - name: Checkout minimap2
       uses: actions/checkout@v4
 
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libhts-dev zlib1g-dev
+
     - name: Compile with ${{ matrix.compiler }}
       run: |
         make CC=${{ matrix.compiler }}
@@ -44,7 +49,7 @@ jobs:
           --volume "${PWD}:/minimap2"
         install: |
           apt-get update -q -y
-          apt-get install -q -y make ${{ matrix.compiler }} zlib1g-dev file
+          apt-get install -q -y make ${{ matrix.compiler }} zlib1g-dev libhts-dev file
         run: |
           cd /minimap2
           make CC=${{ matrix.compiler }} arm_neon=1 aarch64=1 -j
@@ -61,8 +66,14 @@ jobs:
     - name: Checkout minimap2
       uses: actions/checkout@v4
 
+    - name: Install dependencies
+      run: brew install htslib
+
     - name: Compile with ${{ matrix.compiler }}
       run: |
-        make CC=${{ matrix.compiler }} arm_neon=1 aarch64=1 -j
+        HTS_PREFIX="$(brew --prefix htslib)"
+        # CPPFLAGS, не INCLUDES: иначе Makefile не добавит -Isse2neon для ARM
+        make CC=${{ matrix.compiler }} arm_neon=1 aarch64=1 \
+          CPPFLAGS="-DHAVE_KALLOC -I${HTS_PREFIX}/include" \
+          LIBS="-lm -lz -lpthread -L${HTS_PREFIX}/lib -lhts" -j
         file minimap2 | grep arm64
-        
