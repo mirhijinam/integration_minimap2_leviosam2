@@ -122,7 +122,21 @@ void mm_split_reg(mm_reg1_t *r, mm_reg1_t *r2, int n, int qlen, mm128_t *a, int 
 	r->split |= 1, r2->split |= 2;
 }
 
-void mm_set_parent(void *km, float mask_level, int mask_len, int n, mm_reg1_t *r, int sub_diff, int hard_mask_level, float alt_diff_frac) // and compute mm_reg1_t::subsc
+// Сравниваем интервалы до переноса, если они сохранены в orig. Иначе берём
+// текущие координаты. Так не теряем конкурентов, совпавших только после переноса.
+static inline int mm_ref_intervals_differ(const mm_reg1_t *r, const mm_reg_ref_t *orig, int i, int j)
+{
+	if (orig) {
+		return orig[i].rid != orig[j].rid ||
+		       orig[i].rs  != orig[j].rs  ||
+		       orig[i].re  != orig[j].re;
+	}
+	return r[i].rid != r[j].rid ||
+	       r[i].rs  != r[j].rs  ||
+	       r[i].re  != r[j].re;
+}
+
+void mm_set_parent(void *km, float mask_level, int mask_len, int n, mm_reg1_t *r, int sub_diff, int hard_mask_level, float alt_diff_frac, const mm_reg_ref_t *orig)
 {
 	int i, j, k, *w;
 	uint64_t *cov;
@@ -164,11 +178,14 @@ skip_uncov:
 			ol = si < sj? (ei < sj? 0 : ei < ej? ei - sj : ej - sj) : (ej < si? 0 : ej < ei? ej - si : ei - si); // overlap length; TODO: this can be simplified
 			if ((float)ol / min - (float)uncov_len / max > mask_level && uncov_len <= mask_len) { // then this is a secondary hit
 				int cnt_sub = 0, sci = ri->score;
+				// Проверяем, покрывает ли перекрытие весь более короткий интервал на риде.
+				int partial_overlap = ol != min;
 				ri->parent = rp->parent;
 				if (!rp->is_alt && ri->is_alt) sci = mm_alt_score(sci, alt_diff_frac);
 				rp->subsc = rp->subsc > sci? rp->subsc : sci;
 				if (ri->cnt >= rp->cnt) cnt_sub = 1;
-				if (rp->p && ri->p && (rp->rid != ri->rid || rp->rs != ri->rs || rp->re != ri->re || ol != min)) { // the last condition excludes identical hits after DP
+				if (rp->p && ri->p &&
+				    (partial_overlap || mm_ref_intervals_differ(r, orig, w[j], i))) {
 					sci = ri->p->dp_max;
 					if (!rp->is_alt && ri->is_alt) sci = mm_alt_score(sci, alt_diff_frac);
 					rp->p->dp_max2 = rp->p->dp_max2 > sci? rp->p->dp_max2 : sci;

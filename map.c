@@ -2,6 +2,7 @@
 #include <string.h>
 #include <assert.h>
 #include <errno.h>
+#include <inttypes.h>
 #include "kthread.h"
 #include "kvec.h"
 #include "kalloc.h"
@@ -9,6 +10,10 @@
 #include "mmpriv.h"
 #include "bseq.h"
 #include "khash.h"
+#include "lift.h"
+
+// Если после переноса хитов не осталось, UNMAP даёт запись с LO:Z:UM, а DROP пропускает рид.
+enum { LIFT_READ_UNMAP = 1, LIFT_READ_DROP };
 
 mm_tbuf_t *mm_tbuf_init(void)
 {
@@ -206,7 +211,7 @@ static mm128_t *collect_seed_hits(void *km, const mm_mapopt_t *opt, int max_occ,
 static void chain_post(const mm_mapopt_t *opt, int max_chain_gap_ref, const mm_idx_t *mi, void *km, int qlen, int n_segs, const int *qlens, int *n_regs, mm_reg1_t *regs, mm128_t *a)
 {
 	if (!(opt->flag & MM_F_ALL_CHAINS)) { // don't choose primary mapping(s)
-		mm_set_parent(km, opt->mask_level, opt->mask_len, *n_regs, regs, opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop);
+		mm_set_parent(km, opt->mask_level, opt->mask_len, *n_regs, regs, opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop, 0);
 		if (n_segs <= 1) mm_select_sub(km, opt->pri_ratio, mi->k*2, opt->best_n, 1, opt->max_gap * 0.8, n_regs, regs);
 		else mm_select_sub_multi(km, opt->pri_ratio, 0.2f, 0.7f, max_chain_gap_ref, mi->k*2, opt->best_n, n_segs, qlens, n_regs, regs);
 	}
@@ -217,7 +222,7 @@ static mm_reg1_t *align_regs(const mm_mapopt_t *opt, const mm_idx_t *mi, void *k
 	if (!(opt->flag & MM_F_CIGAR)) return regs;
 	regs = mm_align_skeleton(km, opt, mi, qlen, seq, n_regs, regs, a); // this calls mm_filter_regs()
 	if (!(opt->flag & MM_F_ALL_CHAINS)) { // don't choose primary mapping(s)
-		mm_set_parent(km, opt->mask_level, opt->mask_len, *n_regs, regs, opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop);
+		mm_set_parent(km, opt->mask_level, opt->mask_len, *n_regs, regs, opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop, 0);
 		mm_select_sub(km, opt->pri_ratio, mi->k*2, opt->best_n, 0, opt->max_gap * 0.8, n_regs, regs);
 		mm_set_sam_pri(*n_regs, regs);
 	}
@@ -258,18 +263,24 @@ static int mark_contig_competitors(const mm_idx_t *mi, int n, const mm_reg1_t *r
 	return n_del;
 }
 
-static int compact_regs(int n, mm_reg1_t *regs, const uint8_t *del)
+// Убираем отмеченные хиты. Сдвигаем исходные координаты вместе с хитами,
+// чтобы после сжатия regs[i] и orig[i] по-прежнему описывали одно выравнивание.
+static int compact_regs(int n, mm_reg1_t *regs, const uint8_t *del, mm_reg_ref_t *orig)
 {
 	int i, k;
 	for (i = k = 0; i < n; ++i) {
 		if (del[i]) free(regs[i].p);
-		else regs[k++] = regs[i];
+		else {
+			regs[k] = regs[i];
+			if (orig) orig[k] = orig[i];
+			++k;
+		}
 	}
 	return k;
 }
 
 /* mm_set_parent() только накапливает dp_max2, subsc и n_sub, поэтому их обнуляют заранее, как в merge_hits(). */
-static void recompute_sub_stats(void *km, const mm_mapopt_t *opt, int n, mm_reg1_t *regs)
+static void recompute_sub_stats(void *km, const mm_mapopt_t *opt, int n, mm_reg1_t *regs, const mm_reg_ref_t *orig)
 {
 	int i;
 	for (i = 0; i < n; ++i) {
@@ -280,22 +291,96 @@ static void recompute_sub_stats(void *km, const mm_mapopt_t *opt, int n, mm_reg1
 		mm_sync_regs(km, n, regs);
 		return;
 	}
-	mm_set_parent(km, opt->mask_level, opt->mask_len, n, regs, opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop);
+	mm_set_parent(km, opt->mask_level, opt->mask_len, n, regs, opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop, orig);
 	mm_set_sam_pri(n, regs);
 }
 
-static void drop_contig_competitors(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int *n_regs, mm_reg1_t *regs)
+// Возвращаем число удалённых хитов. Если предстоит перенос, lift_regs
+// пересчитает оценки один раз, когда будет известен итоговый набор кандидатов.
+static int drop_contig_competitors(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int *n_regs, mm_reg1_t *regs)
 {
-	int n = *n_regs;
+	int n = *n_regs, n_del;
 	uint8_t *del;
-	if (n <= 1) return;
+	if (n <= 1) return 0;
 	del = (uint8_t*)kmalloc(km, n);
-	if (mark_contig_competitors(mi, n, regs, del) > 0) {
-		*n_regs = compact_regs(n, regs, del);
-		recompute_sub_stats(km, opt, *n_regs, regs);
+	n_del = mark_contig_competitors(mi, n, regs, del);
+	if (n_del) {
+		*n_regs = compact_regs(n, regs, del, 0);
+		if (!opt->lift) recompute_sub_stats(km, opt, *n_regs, regs, 0);
 	}
 	kfree(km, del);
+	return n_del;
 }
+
+#ifdef MM_HAVE_LEVIOSAM
+// Переносим все выравнивания одного рида до расчёта MAPQ и выбора пары.
+// filtered означает, что фильтр по именам уже удалил часть конкурентов.
+static void lift_regs(mm_tbuf_t *b, const mm_mapopt_t *opt, int seg, int *n_regs, mm_reg1_t *regs, int filtered)
+{
+	static int warned;
+	int i, n = *n_regs, clipped = 0, crossed_read = 0;
+	mm_reg_ref_t *orig;
+	uint8_t *del = 0;
+	if (n == 0) return;
+	// Два разных исходных интервала могут совпасть на хромосоме.
+	// Для сравнения конкурентов в mm_set_parent сохраняем координаты до переноса.
+	orig = n > 1 ? (mm_reg_ref_t*)kmalloc(b->km, n * sizeof(*orig)) : 0;
+	for (i = 0; i < n; ++i) {
+		mm_reg1_t *r = &regs[i];
+		mm_reg_ref_t ref = {r->rid, r->rs, r->re};
+		int ret, crossed, qs = r->qs, qe = r->qe;
+		if (orig) orig[i] = ref;
+		ret = mm_lift_reg(opt->lift, r, &crossed);
+		if (ret == MM_LIFT_OK) {
+			r->lifted = 1;
+			r->lift_crossed = crossed;
+			r->lift_changed = crossed || r->rid != ref.rid || r->rs != ref.rs || r->re != ref.re;
+			clipped |= r->qs != qs || r->qe != qe;
+		} else if (ret != MM_LIFT_NOOP) {
+			// О внутренней ошибке сообщаем один раз за запуск, даже если её встретили несколько потоков.
+			if (ret == MM_LIFT_ERR && mm_verbose >= 2 && __sync_bool_compare_and_swap(&warned, 0, 1))
+				fprintf(stderr, "[lift] failed to project an alignment; applying the output policy where needed\n");
+			if (opt->lift_unmapped == MM_LIFT_KEEP) continue;
+			// При ошибке исходный хит можно вывести, только если его референс есть в заголовке SAM.
+			if (ret == MM_LIFT_ERR && !mm_lift_is_source_only(opt->lift, ref.rid)) continue;
+			// В режиме unmap отказ для лучшего или основного хита снимает все
+			// выравнивания этого конца. Для вторичного удаляем только сам хит.
+			if (opt->lift_unmapped == MM_LIFT_UNMAP && (i == 0 || r->sam_pri)) {
+				int j;
+				for (j = 0; j < n; ++j) free(regs[j].p);
+				*n_regs = 0;
+				b->lift_status[seg] = LIFT_READ_UNMAP;
+				kfree(b->km, orig);
+				kfree(b->km, del);
+				return;
+			}
+			if (!del) del = (uint8_t*)kcalloc(b->km, n, 1);
+			del[i] = 1;
+		}
+	}
+	if (del) {
+		*n_regs = compact_regs(n, regs, del, orig);
+		if (*n_regs == 0) b->lift_status[seg] = LIFT_READ_DROP;
+	}
+	// Простой перенос сохраняет накопленные оценки, в том числе вклад хитов, отсечённых mm_select_sub.
+	if (clipped || filtered || del)
+		recompute_sub_stats(b->km, opt, *n_regs, regs, orig);
+	kfree(b->km, del);
+	kfree(b->km, orig);
+	// Для диагностики ищем перекрытие на одной цепи ДНК и по риду, и по референсу.
+	// Совпадение после переноса само по себе не доказывает, что это дубль.
+	for (i = 0; i < *n_regs; ++i) {
+		const mm_reg1_t *r = &regs[i], *p;
+		crossed_read |= r->lift_crossed;
+		if (r->parent == i || r->parent < 0 || r->parent >= *n_regs) continue;
+		p = &regs[r->parent];
+		if ((r->lift_changed || p->lift_changed) && r->rid == p->rid && r->rev == p->rev &&
+		    r->rs < p->re && p->rs < r->re && r->qs < p->qe && p->qs < r->qe)
+			++b->lift_duplicates;
+	}
+	b->lift_crossed += crossed_read;
+}
+#endif
 
 /*
  * Перед mm_pair сохраняем хиты на контигах и хромосомах: паре может
@@ -303,15 +388,28 @@ static void drop_contig_competitors(void *km, const mm_mapopt_t *opt, const mm_i
  * Для независимых выравниваний filter включает фильтрацию до расчёта MAPQ.
  * При --split-prefix фильтруем один раз после объединения частей.
  */
-static void finish_segments(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int n_segs, int *n_regs, mm_reg1_t **regs, const int *rep_len, int filter)
+static void finish_segments(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int n_segs, int *n_regs, mm_reg1_t **regs, const int *rep_len, int filter, mm_tbuf_t *b, const char **seqs)
 {
 	int i;
-	if (filter && !(n_segs == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR))) {
-		for (i = 0; i < n_segs; ++i)
-			drop_contig_competitors(km, opt, mi, &n_regs[i], regs[i]);
-	}
-	for (i = 0; i < n_segs; ++i)
+	filter = filter && !(n_segs == 2 && opt->pe_ori >= 0 && (opt->flag & MM_F_CIGAR));
+	for (i = 0; i < n_segs; ++i) {
+		int filtered = filter && drop_contig_competitors(km, opt, mi, &n_regs[i], regs[i]);
+#ifdef MM_HAVE_LEVIOSAM
+		// Перенос меняет имена референсов. Выполняем его после фильтра по именам,
+		// чтобы к вызову mm_pair оба конца уже были в координатах хромосомы.
+		if (opt->lift) lift_regs(b, opt, i, &n_regs[i], regs[i], filtered);
+#else
+		(void)filtered;
+#endif
 		mm_set_mapq2(km, n_regs[i], regs[i], opt->min_chain_score, opt->a, rep_len[i], !!(opt->flag & (MM_F_SR|MM_F_SR_RNA)), !!(opt->flag & MM_F_SPLICE));
+		if (opt->lift) {
+			int j;
+			// MAPQ использует исходную долю совпадений. Статистики SAM считаем по целевой последовательности.
+			for (j = 0; j < n_regs[i]; ++j)
+				if (regs[i][j].lift_changed && regs[i][j].p)
+					mm_update_lift_stats(km, mi, seqs[i], &regs[i][j], !!(opt->flag & MM_F_EQX));
+		}
+	}
 }
 
 /*
@@ -439,19 +537,19 @@ static void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, c
 		regs0 = align_regs(opt, mi, b->km, qlens[0], seqs[0], &n_regs0, regs0, a);
 		regs0 = (mm_reg1_t*)realloc(regs0, sizeof(*regs0) * n_regs0);
 		// Для --split-prefix фильтруем один раз после объединения всех частей.
-		if (finish) finish_segments(b->km, opt, mi, 1, &n_regs0, &regs0, &rep_len, !opt->split_prefix);
+		if (finish) finish_segments(b->km, opt, mi, 1, &n_regs0, &regs0, &rep_len, !opt->split_prefix, b, seqs);
 		n_regs[0] = n_regs0, regs[0] = regs0;
 	} else { // multi-segment
 		mm_seg_t *seg;
 		seg = mm_seg_gen(b->km, hash, n_segs, qlens, n_regs0, regs0, n_regs, regs, a); // split fragment chain to separate segment chains
 		for (i = 0; i < n_segs; ++i) {
-			mm_set_parent(b->km, opt->mask_level, opt->mask_len, n_regs[i], regs[i], opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop); // update mm_reg1_t::parent
+			mm_set_parent(b->km, opt->mask_level, opt->mask_len, n_regs[i], regs[i], opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop, 0);
 			regs[i] = align_regs(opt, mi, b->km, qlens[i], seqs[i], &n_regs[i], regs[i], seg[i].a);
 			seg_rep_len[i] = rep_len;
 		}
 		free(regs0);
 		mm_seg_free(b->km, n_segs, seg);
-		if (finish) finish_segments(b->km, opt, mi, n_segs, n_regs, regs, seg_rep_len, !opt->split_prefix);
+		if (finish) finish_segments(b->km, opt, mi, n_segs, n_regs, regs, seg_rep_len, !opt->split_prefix, b, seqs);
 		if (finish && !opt->split_prefix && n_segs == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR))
 			mm_pair(b->km, max_chain_gap_ref, opt->pe_bonus, opt->a * 2 + opt->b, opt->a, qlens, n_regs, regs); // pairing
 	}
@@ -481,13 +579,15 @@ static void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, c
 
 void mm_map_frag(const mm_idx_t *mi, int n_segs, const int *qlens, const char **seqs, int *n_regs, mm_reg1_t **regs, mm_tbuf_t *b, const mm_mapopt_t *opt, const char *qname)
 {
+	// Поток повторно использует буфер. Сбрасываем статусы фрагмента, сохраняя счётчики потока.
+	if (opt->lift) memset(b->lift_status, 0, sizeof(b->lift_status));
 	if ((opt->flag & MM_F_WEAK_PAIRING) && n_segs == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR)) {
 		int i, rep_len[2];
 		for (i = 0; i < n_segs; ++i) {
 			mm_map_frag_core(mi, 1, &qlens[i], &seqs[i], &n_regs[i], &regs[i], b, opt, qname, 0);
 			rep_len[i] = b->rep_len;
 		}
-		finish_segments(b->km, opt, mi, n_segs, n_regs, regs, rep_len, !opt->split_prefix);
+		finish_segments(b->km, opt, mi, n_segs, n_regs, regs, rep_len, !opt->split_prefix, b, seqs);
 		if (!opt->split_prefix)
 			mm_pair(b->km, opt->max_gap_ref, opt->pe_bonus, opt->a * 2 + opt->b, opt->a, qlens, n_regs, regs);
 	} else {
@@ -517,6 +617,7 @@ typedef struct {
 	int n_parts;
 	uint32_t *rid_shift;
 	FILE *fp_split, **fp_parts;
+	uint64_t lift_crossed, lift_duplicates;
 } pipeline_t;
 
 typedef struct {
@@ -526,6 +627,7 @@ typedef struct {
 	int *n_reg, *seg_off, *n_seg, *rep_len, *frag_gap;
 	mm_reg1_t **reg;
 	mm_tbuf_t **buf;
+	uint8_t *lift_status; // Сохраняем решение по каждому концу до записи SAM.
 } step_t;
 
 /*
@@ -574,12 +676,15 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
 			mm_map_frag(s->p->mi, 1, &qlens[j], &qseqs[j], &s->n_reg[off+j], &s->reg[off+j], b, s->p->opt, s->seq[off+j].name);
 			s->rep_len[off + j] = b->rep_len;
 			s->frag_gap[off + j] = b->frag_gap;
+			// При независимом картировании каждый конец занимает позицию 0 в буфере потока.
+			if (s->lift_status) s->lift_status[off + j] = b->lift_status[0];
 		}
 	} else {
 		mm_map_frag(s->p->mi, s->n_seg[i], qlens, qseqs, &s->n_reg[off], &s->reg[off], b, s->p->opt, s->seq[off].name);
 		for (j = 0; j < s->n_seg[i]; ++j) {
 			s->rep_len[off + j] = b->rep_len;
 			s->frag_gap[off + j] = b->frag_gap;
+			if (s->lift_status) s->lift_status[off + j] = b->lift_status[j];
 		}
 	}
 	for (j = 0; j < s->n_seg[i]; ++j) // flip the query strand and coordinate to the original read strand
@@ -643,14 +748,14 @@ static void merge_hits(step_t *s)
 				r->n_sub = 0; // n_sub will be an underestimate as we don't see all the chains now, but it can't be accurate anyway
 			}
 			mm_hit_sort(km, &s->n_reg[k], s->reg[k], opt->alt_drop);
-			mm_set_parent(km, opt->mask_level, opt->mask_len, s->n_reg[k], s->reg[k], opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop);
+			mm_set_parent(km, opt->mask_level, opt->mask_len, s->n_reg[k], s->reg[k], opt->a * 2 + opt->b, opt->flag&MM_F_HARD_MLEVEL, opt->alt_drop, 0);
 			if (!(opt->flag & MM_F_ALL_CHAINS)) {
 				mm_select_sub(km, opt->pri_ratio, s->p->mi->k*2, opt->best_n, 0, opt->max_gap * 0.8, &s->n_reg[k], s->reg[k]);
 				mm_set_sam_pri(s->n_reg[k], s->reg[k]);
 			}
 			seg_rep_len[i] = rep_len;
 		}
-		finish_segments(km, opt, s->p->mi, s->n_seg[f], &s->n_reg[k0], &s->reg[k0], seg_rep_len, 1);
+		finish_segments(km, opt, s->p->mi, s->n_seg[f], &s->n_reg[k0], &s->reg[k0], seg_rep_len, 1, 0, 0);
 		if (s->n_seg[f] == 2 && opt->pe_ori >= 0 && (opt->flag&MM_F_CIGAR)) {
 			int j;
 			/* В tmp регионы уже возвращены на исходные strands; mm_pair
@@ -693,6 +798,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			s->rep_len = s->n_seg + s->n_seq;
 			s->frag_gap = s->rep_len + s->n_seq;
 			s->reg = (mm_reg1_t**)calloc(s->n_seq, sizeof(mm_reg1_t*));
+			if (p->opt->lift) s->lift_status = (uint8_t*)calloc(s->n_seq, 1);
 			for (i = 1, j = 0; i <= s->n_seq; ++i)
 				if (i == s->n_seq || !frag_mode || !mm_qname_same(s->seq[i-1].name, s->seq[i].name)) {
 					s->n_seg[s->n_frag] = i - j;
@@ -709,13 +815,20 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		void *km = 0;
         step_t *s = (step_t*)in;
 		const mm_idx_t *mi = p->mi;
-		for (i = 0; i < p->n_threads; ++i) mm_tbuf_destroy(s->buf[i]);
+		// Картирование этой порции завершено. Теперь можно сложить счётчики всех потоков.
+		for (i = 0; i < p->n_threads; ++i) {
+			p->lift_crossed += s->buf[i]->lift_crossed;
+			p->lift_duplicates += s->buf[i]->lift_duplicates;
+			mm_tbuf_destroy(s->buf[i]);
+		}
 		free(s->buf);
 		if ((p->opt->flag & MM_F_OUT_CS) && !(mm_dbg_flag & MM_DBG_NO_KALLOC)) km = km_init();
 		for (k = 0; k < s->n_frag; ++k) {
 			int seg_st = s->seg_off[k], seg_en = s->seg_off[k] + s->n_seg[k];
 			for (i = seg_st; i < seg_en; ++i) {
 				mm_bseq1_t *t = &s->seq[i];
+				int lift_status = s->lift_status ? s->lift_status[i] : 0;
+				if (lift_status == LIFT_READ_DROP) continue;
 				if (p->opt->split_prefix && p->n_parts == 0) { // then write to temporary files
 					mm_err_fwrite(&s->n_reg[i],    sizeof(int), 1, p->fp_split);
 					mm_err_fwrite(&s->rep_len[i],  sizeof(int), 1, p->fp_split);
@@ -742,14 +855,14 @@ static void *worker_pipeline(void *shared, int step, void *in)
 						if ((p->opt->flag & MM_F_NO_PRINT_2ND) && r->id != r->parent)
 							continue;
 						if (p->opt->flag & MM_F_OUT_SAM)
-							mm_write_sam3(&p->str, mi, t, i - seg_st, j, s->n_seg[k], &s->n_reg[seg_st], (const mm_reg1_t*const*)&s->reg[seg_st], km, p->opt->flag, s->rep_len[i]);
+							mm_write_sam3(&p->str, mi, t, i - seg_st, j, s->n_seg[k], &s->n_reg[seg_st], (const mm_reg1_t*const*)&s->reg[seg_st], km, p->opt->flag, s->rep_len[i], 0);
 						else
 							mm_write_paf4(&p->str, mi, t, r, km, p->opt->flag, s->rep_len[i], s->n_seg[k], i - seg_st);
 						mm_err_puts(p->str.s);
 					}
 				} else if ((p->opt->flag & MM_F_PAF_NO_HIT) || ((p->opt->flag & MM_F_OUT_SAM) && !(p->opt->flag & MM_F_SAM_HIT_ONLY))) { // output an empty hit, if requested
 					if (p->opt->flag & MM_F_OUT_SAM)
-						mm_write_sam3(&p->str, mi, t, i - seg_st, -1, s->n_seg[k], &s->n_reg[seg_st], (const mm_reg1_t*const*)&s->reg[seg_st], km, p->opt->flag, s->rep_len[i]);
+						mm_write_sam3(&p->str, mi, t, i - seg_st, -1, s->n_seg[k], &s->n_reg[seg_st], (const mm_reg1_t*const*)&s->reg[seg_st], km, p->opt->flag, s->rep_len[i], lift_status == LIFT_READ_UNMAP);
 					else
 						mm_write_paf4(&p->str, mi, t, 0, 0, p->opt->flag, s->rep_len[i], s->n_seg[k], i - seg_st);
 					mm_err_puts(p->str.s);
@@ -764,6 +877,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			}
 		}
 		free(s->reg); free(s->n_reg); free(s->seq); // seg_off, n_seg, rep_len and frag_gap were allocated with reg; no memory leak here
+		free(s->lift_status);
 		km_destroy(km);
 		if (mm_verbose >= 3)
 			fprintf(stderr, "[M::%s::%.3f*%.2f] mapped %d sequences\n", __func__, realtime() - mm_realtime0, cputime() / (realtime() - mm_realtime0), s->n_seq);
@@ -807,6 +921,12 @@ int mm_map_file_frag(const mm_idx_t *idx, int n_segs, const char **fn, const mm_
 	pl_threads = n_threads == 1? 1 : (opt->flag&MM_F_2_IO_THREADS)? 3 : 2;
 	kt_pipeline(pl_threads, worker_pipeline, &pl, 3);
 
+	// При уровне подробности от 3 выводим итоги переноса по всем потокам.
+	// Рид с переходом через разрыв chain учитываем один раз, а каждое вторичное
+	// выравнивание, перекрывающее основное после переноса, считаем отдельно.
+	if (opt->lift && mm_verbose >= 3)
+		fprintf(stderr, "[lift] %" PRIu64 " reads crossed a chain gap; %" PRIu64 " secondary alignments overlap their primary after projection\n",
+		        pl.lift_crossed, pl.lift_duplicates);
 	free(pl.str.s);
 	if (pl.fp_split) fclose(pl.fp_split);
 	for (i = 0; i < pl.n_fp; ++i)

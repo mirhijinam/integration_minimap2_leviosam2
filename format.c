@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include "kalloc.h"
 #include "mmpriv.h"
+#include "lift.h"
 
 static char mm_rg_id[256];
 
@@ -115,15 +116,22 @@ err_set_rg:
 	return -1;
 }
 
-int mm_write_sam_hdr(const mm_idx_t *idx, const char *rg, const char *ver, int argc, char *argv[])
+int mm_write_sam_hdr(const mm_idx_t *idx, const char *rg, const char *ver, int argc, char *argv[], const mm_mapopt_t *opt)
 {
 	kstring_t str = {0,0,0};
 	int ret = 0;
 	mm_sprintf_lite(&str, "@HD\tVN:1.6\tSO:unsorted\tGO:query\n");
 	if (idx) {
 		uint32_t i;
-		for (i = 0; i < idx->n_seq; ++i)
+		for (i = 0; i < idx->n_seq; ++i) {
+#ifdef MM_HAVE_LEVIOSAM
+			// Контиг, который служит только источником переноса, нужен в @SQ
+			// лишь при keep, когда в SAM может остаться исходное выравнивание.
+			if (opt->lift && opt->lift_unmapped != MM_LIFT_KEEP && mm_lift_is_source_only(opt->lift, i))
+				continue;
+#endif
 			mm_sprintf_lite(&str, "@SQ\tSN:%s\tLN:%d\n", idx->seq[i].name, idx->seq[i].len);
+		}
 	}
 	if (rg) ret = sam_write_rg_line(&str, rg);
 	mm_sprintf_lite(&str, "@PG\tID:minimap2\tPN:minimap2");
@@ -308,7 +316,8 @@ static void write_MD_core(kstring_t *s, const uint8_t *tseq, const uint8_t *qseq
 		assert((op >= MM_CIGAR_MATCH && op <= MM_CIGAR_N_SKIP) || op == MM_CIGAR_EQ_MATCH || op == MM_CIGAR_X_MISMATCH);
 		if (op == MM_CIGAR_MATCH || op == MM_CIGAR_EQ_MATCH || op == MM_CIGAR_X_MISMATCH) {
 			for (j = 0; j < len; ++j) {
-				if (qseq[q_off + j] != tseq[t_off + j]) {
+				// В MD после переноса неоднозначное основание рида считаем отличием даже напротив N.
+				if (qseq[q_off + j] != tseq[t_off + j] || (r->lift_changed && qseq[q_off + j] >= 4)) {
 					mm_sprintf_lite(s, "%d%c", l_MD, "ACGTN"[tseq[t_off + j]]);
 					l_MD = 0;
 				} else ++l_MD;
@@ -326,7 +335,8 @@ static void write_MD_core(kstring_t *s, const uint8_t *tseq, const uint8_t *qseq
 			t_off += len;
 		}
 	}
-	if (l_MD > 0) mm_sprintf_lite(s, "%d", l_MD);
+	// После переноса завершаем MD числом совпадений, включая ноль после замены или удаления.
+	if (l_MD > 0 || r->lift_changed) mm_sprintf_lite(s, "%d", l_MD);
 	assert(t_off == r->re - r->rs && q_off == r->qe - r->qs);
 }
 
@@ -509,7 +519,7 @@ static void write_sam_cigar(kstring_t *s, int sam_flag, int in_tag, int qlen, co
 	}
 }
 
-void mm_write_sam3(kstring_t *s, const mm_idx_t *mi, const mm_bseq1_t *t, int seg_idx, int reg_idx, int n_seg, const int *n_regss, const mm_reg1_t *const* regss, void *km, int64_t opt_flag, int rep_len)
+void mm_write_sam3(kstring_t *s, const mm_idx_t *mi, const mm_bseq1_t *t, int seg_idx, int reg_idx, int n_seg, const int *n_regss, const mm_reg1_t *const* regss, void *km, int64_t opt_flag, int rep_len, int lift_unmapped)
 {
 	const int max_bam_cigar_op = 65535;
 	int flag, n_regs = n_regss[seg_idx], cigar_in_tag = 0;
@@ -627,6 +637,10 @@ void mm_write_sam3(kstring_t *s, const mm_idx_t *mi, const mm_bseq1_t *t, int se
 
 	// write tags
 	if (mm_rg_id[0]) mm_sprintf_lite(s, "\tRG:Z:%s", mm_rg_id);
+	// L отмечает успешный перенос, включая тождественный. UM отличает отказ
+	// при переносе от случая, когда minimap2 изначально не нашёл выравнивания.
+	if (r && r->lifted) mm_sprintf_lite(s, "\tLO:Z:L");
+	if (lift_unmapped) mm_sprintf_lite(s, "\tLO:Z:UM");
 	if (n_seg > 2) mm_sprintf_lite(s, "\tFI:i:%d", seg_idx);
 	if (r) {
 		write_tags(s, r);
@@ -670,7 +684,7 @@ void mm_write_sam3(kstring_t *s, const mm_idx_t *mi, const mm_bseq1_t *t, int se
 
 void mm_write_sam2(kstring_t *s, const mm_idx_t *mi, const mm_bseq1_t *t, int seg_idx, int reg_idx, int n_seg, const int *n_regss, const mm_reg1_t *const* regss, void *km, int64_t opt_flag)
 {
-	mm_write_sam3(s, mi, t, seg_idx, reg_idx, n_seg, n_regss, regss, km, opt_flag, -1);
+	mm_write_sam3(s, mi, t, seg_idx, reg_idx, n_seg, n_regss, regss, km, opt_flag, -1, 0);
 }
 
 void mm_write_sam(kstring_t *s, const mm_idx_t *mi, const mm_bseq1_t *t, const mm_reg1_t *r, int n_regs, const mm_reg1_t *regs)
