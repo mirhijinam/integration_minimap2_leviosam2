@@ -6,6 +6,7 @@ OBJS=		kthread.o kalloc.o misc.o bseq.o sketch.o sdust.o options.o index.o \
 			ksw2_ll_sse.o
 PROG=		minimap2
 PROG_EXTRA=	sdust minimap2-lite
+LIFT_TESTS=	test_lift lift_sam
 LIBS=		-lm -lz -lpthread -lhts
 
 # htslib из homebrew для clang.
@@ -75,15 +76,15 @@ cigar.ls2.o: $(LS2_DIR)/cigar.cpp $(LS2_DIR)/cigar.hpp Makefile
 $(LIFT_OBJS):
 		$(CXX) -c $(filter-out -Wc++-compat,$(CFLAGS)) $(CXXFLAGS) -std=c++17 $(INCLUDES) -I$(LS2_DIR) $< -o $@
 
-test_lift.o: test/test_lift.c lift.h minimap.h
+$(addsuffix .o,$(LIFT_TESTS)): %.o: test/%.c lift.h minimap.h Makefile
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) -I. $< -o $@
 
-test_lift: test_lift.o $(LIFT_OBJS) libminimap2.a
+$(LIFT_TESTS): %: %.o $(LIFT_OBJS) libminimap2.a
 		$(CXX) $(CFLAGS) $^ -o $@ $(LIBS)
 else
-.PHONY: test_lift
-test_lift:
-		@echo "test_lift requires make LEVIOSAM=1 test_lift" >&2
+.PHONY: $(LIFT_TESTS)
+$(LIFT_TESTS):
+		@echo "$@ requires make LEVIOSAM=1 $@" >&2
 		@exit 1
 endif
 
@@ -148,7 +149,7 @@ ksw2_exts2_neon.o:ksw2_exts2_sse.c ksw2.h kalloc.h
 # other non-file targets
 
 clean:
-		rm -fr gmon.out .minimap2.mode libminimap2.a.tmp *.o a.out $(PROG) $(PROG_EXTRA) test_lift *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg*
+		rm -fr gmon.out .minimap2.mode libminimap2.a.tmp *.o a.out $(PROG) $(PROG_EXTRA) $(LIFT_TESTS) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg*
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(CPPFLAGS) -- *.c)
