@@ -1,0 +1,7 @@
+integrated_vs,group,reads,same_RNAME_POS,same_MAPQ,same_CIGAR,same_all
+mapped,all,20000,19920,20000,19994,19920
+mapped,contigs,80,0,80,74,0
+leviosam2,all,20000,20000,20000,20000,20000
+leviosam2,contigs,80,80,80,80,80
+direct,all,20000,19999,19998,19999,19997
+direct,contigs,80,79,78,79,77

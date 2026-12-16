@@ -6,6 +6,7 @@ OBJS=		kthread.o kalloc.o misc.o bseq.o sketch.o sdust.o options.o index.o \
 			ksw2_ll_sse.o
 PROG=		minimap2
 PROG_EXTRA=	sdust minimap2-lite
+LIFT_TESTS=	test_lift lift_sam
 LIBS=		-lm -lz -lpthread -lhts
 
 # htslib из homebrew для clang.
@@ -57,14 +58,51 @@ all:$(PROG)
 
 extra:all $(PROG_EXTRA)
 
-minimap2:main.o libminimap2.a
-		$(CC) $(CFLAGS) main.o -o $@ -L. -lminimap2 $(LIBS)
+MAIN_OBJS = main.o
+LINK = $(CC)
+ifeq ($(LEVIOSAM),1)
+	LS2_DIR = tools/integrate-liftover/leviosam2
+	LIFT_OBJS = lift_ls2.o chain.ls2.o cigar.ls2.o
+	MAIN_OBJS = main.ls2.o map.ls2.o format.ls2.o $(LIFT_OBJS)
+	LINK = $(CXX)
+
+# Версии с переносом линкуем перед обычной C-библиотекой libminimap2.a.
+main.ls2.o map.ls2.o format.ls2.o: %.ls2.o: %.c
+		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) -DMM_HAVE_LEVIOSAM $< -o $@
+
+lift_ls2.o: lift_ls2.cpp lift.h minimap.h $(LS2_DIR)/chain.hpp Makefile
+chain.ls2.o: $(LS2_DIR)/chain.cpp $(LS2_DIR)/chain.hpp $(LS2_DIR)/cigar.hpp Makefile
+cigar.ls2.o: $(LS2_DIR)/cigar.cpp $(LS2_DIR)/cigar.hpp Makefile
+$(LIFT_OBJS):
+		$(CXX) -c $(filter-out -Wc++-compat,$(CFLAGS)) $(CXXFLAGS) -std=c++17 $(INCLUDES) -I$(LS2_DIR) $< -o $@
+
+$(addsuffix .o,$(LIFT_TESTS)): %.o: test/%.c lift.h minimap.h Makefile
+		$(CC) -c $(CFLAGS) $(CPPFLAGS) $(INCLUDES) -I. $< -o $@
+
+$(LIFT_TESTS): %: %.o $(LIFT_OBJS) libminimap2.a
+		$(CXX) $(CFLAGS) $^ -o $@ $(LIBS)
+else
+.PHONY: $(LIFT_TESTS)
+$(LIFT_TESTS):
+		@echo "$@ requires make LEVIOSAM=1 $@" >&2
+		@exit 1
+endif
+
+# При смене режима перелинковываем minimap2, даже если все .o старше него.
+ifneq ($(shell cat .minimap2.mode 2>/dev/null),$(MAIN_OBJS))
+.PHONY: minimap2
+endif
+
+minimap2:$(MAIN_OBJS) libminimap2.a
+		$(LINK) $(CFLAGS) $^ -o $@ $(LIBS)
+		@echo $(MAIN_OBJS) > .$@.mode
 
 minimap2-lite:example.o libminimap2.a
 		$(CC) $(CFLAGS) $< -o $@ -L. -lminimap2 $(LIBS)
 
-libminimap2.a:$(OBJS)
-		$(AR) -csru $@ $(OBJS)
+# Сначала собираем новый архив, чтобы в нём не остались устаревшие модули.
+libminimap2.a:$(OBJS) Makefile
+		$(AR) -csr $@.tmp $(OBJS) && mv $@.tmp $@
 
 sdust:sdust.c kalloc.o kalloc.h kdq.h kvec.h kseq.h ketopt.h sdust.h linked_vcf_list.h
 		$(CC) -D_SDUST_MAIN $(CFLAGS) $< kalloc.o -o $@ -lz
@@ -111,7 +149,7 @@ ksw2_exts2_neon.o:ksw2_exts2_sse.c ksw2.h kalloc.h
 # other non-file targets
 
 clean:
-		rm -fr gmon.out *.o a.out $(PROG) $(PROG_EXTRA) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg*
+		rm -fr gmon.out .minimap2.mode libminimap2.a.tmp *.o a.out $(PROG) $(PROG_EXTRA) $(LIFT_TESTS) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg*
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(CPPFLAGS) -- *.c)
@@ -122,7 +160,7 @@ align.o: minimap.h mmpriv.h bseq.h kseq.h ksw2.h kalloc.h
 bseq.o: bseq.h kvec.h kalloc.h kseq.h
 esterr.o: mmpriv.h minimap.h bseq.h kseq.h
 example.o: minimap.h kseq.h
-format.o: kalloc.h mmpriv.h minimap.h bseq.h kseq.h
+format.o format.ls2.o: kalloc.h mmpriv.h minimap.h bseq.h kseq.h lift.h
 hit.o: mmpriv.h minimap.h bseq.h kseq.h kalloc.h khash.h
 index.o: kthread.h bseq.h minimap.h mmpriv.h kseq.h ksw2.h kalloc.h kvec.h
 index.o: khash.h ksort.h
@@ -134,9 +172,9 @@ ksw2_extz2_sse.o: ksw2.h kalloc.h
 ksw2_ll_sse.o: ksw2.h kalloc.h
 kthread.o: kthread.h
 lchain.o: mmpriv.h minimap.h bseq.h kseq.h kalloc.h krmq.h
-main.o: bseq.h minimap.h mmpriv.h kseq.h ketopt.h
-map.o: kthread.h kvec.h kalloc.h sdust.h mmpriv.h minimap.h bseq.h kseq.h
-map.o: khash.h ksort.h
+main.o main.ls2.o: bseq.h minimap.h mmpriv.h kseq.h ketopt.h lift.h
+map.o map.ls2.o: kthread.h kvec.h kalloc.h sdust.h mmpriv.h minimap.h bseq.h kseq.h lift.h
+map.o map.ls2.o: khash.h ksort.h
 misc.o: mmpriv.h minimap.h bseq.h kseq.h ksort.h
 options.o: mmpriv.h minimap.h bseq.h kseq.h
 pe.o: mmpriv.h minimap.h bseq.h kseq.h kvec.h kalloc.h ksort.h

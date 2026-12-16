@@ -64,6 +64,7 @@ void mm_mapopt_init(mm_mapopt_t *opt)
 	opt->pe_bonus = 33;
 
 	opt->jump_min_match = 3;
+	opt->lift_gap = 20; // Максимальный разрыв между блоками chain в основаниях.
 }
 
 void mm_mapopt_update(mm_mapopt_t *opt, const mm_idx_t *mi)

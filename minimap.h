@@ -121,7 +121,10 @@ typedef struct {
 	int32_t mlen, blen;     // seeded exact match length; seeded alignment block length
 	int32_t n_sub;          // number of suboptimal mappings
 	int32_t score0;         // initial chaining score (before chain merging/spliting)
-	uint32_t mapq:8, split:2, rev:1, inv:1, sam_pri:1, proper_frag:1, pe_thru:1, seg_split:1, seg_id:8, split_inv:1, is_alt:1, strand_retained:1, is_spliced:1, dummy:4;
+	// lifted отмечает успешный перенос, в том числе без изменения координат.
+	// lift_crossed отмечает переход между блоками chain. При таком переходе
+	// или смене координат lift_changed требует обновить статистику для SAM.
+	uint32_t mapq:8, split:2, rev:1, inv:1, sam_pri:1, proper_frag:1, pe_thru:1, seg_split:1, seg_id:8, split_inv:1, is_alt:1, strand_retained:1, is_spliced:1, lifted:1, lift_changed:1, lift_crossed:1, dummy:1;
 	uint32_t hash;
 	float div;
 	mm_extra_t *p;
@@ -190,6 +193,9 @@ typedef struct {
 	int64_t cap_kalloc;
 
 	const char *split_prefix;
+	const char *lift_chain; // Путь к файлу соответствий между контигами и хромосомами.
+	int lift_gap, lift_unmapped; // Допустимый разрыв chain и действие при отказе переноса.
+	const struct mm_lift_s *lift; // общий неизменяемый индекс переноса
 } mm_mapopt_t;
 
 // index reader
@@ -208,6 +214,8 @@ typedef struct {
 struct mm_tbuf_s {
 	void *km;
 	int rep_len, frag_gap;
+	uint8_t lift_status[MM_MAX_SEG]; // Решение о выводе каждого конца текущего фрагмента.
+	uint64_t lift_crossed, lift_duplicates; // Счётчики ридов и вторичных выравниваний этого потока.
 };
 
 typedef struct mm_tbuf_s mm_tbuf_t;

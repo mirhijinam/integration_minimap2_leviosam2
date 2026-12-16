@@ -206,7 +206,9 @@ static void mm_update_cigar_eqx(mm_reg1_t *r, const uint8_t *qseq, const uint8_t
 		}
 	}
 	// update in-place if we can
-	if (n_EQX == n_M) {
+	// После переноса целый блок M может состоять из замен. Даже при том же
+	// числе операций нужно проверить основания, прежде чем записывать "=".
+	if (n_EQX == n_M && !r->lift_changed) {
 		for (k = 0; k < r->p->n_cigar; ++k) {
 			uint32_t op = r->p->cigar[k]&0xf, len = r->p->cigar[k]>>4;
 			if (op == MM_CIGAR_MATCH) r->p->cigar[k] = len << 4 | MM_CIGAR_EQ_MATCH;
@@ -300,6 +302,70 @@ static void mm_update_extra(mm_reg1_t *r, const uint8_t *qseq, const uint8_t *ts
 	p->dp_max = p->dp_max0 = (int32_t)(max + .499);
 	assert(qoff == r->qe - r->qs && toff == r->re - r->rs);
 	if (is_eqx) mm_update_cigar_eqx(r, qseq, tseq); // NB: it has to be called here as changes to qseq and tseq are not returned
+}
+
+// Обновляем статистику для SAM по перенесённому CIGAR и основаниям хромосомы.
+// MAPQ уже рассчитан. Оценки исходного выравнивания AS и ms сохраняем.
+void mm_update_lift_stats(void *km, const mm_idx_t *mi, const char *seq, mm_reg1_t *r, int is_eqx)
+{
+	extern unsigned char seq_nt4_table[256];
+	int i, qoff = 0, toff = 0;
+	uint32_t k, n_eqx = 0;
+	mm_extra_t *p = r->p;
+	uint8_t *qseq = (uint8_t*)kmalloc(km, r->qe - r->qs);
+	uint8_t *tseq = (uint8_t*)kmalloc(km, r->re - r->rs);
+	mm_idx_getseq(mi, r->rid, r->rs, r->re, tseq);
+	// Для обратной цепи ДНК строим обратную комплементарную последовательность выровненной части рида.
+	for (i = r->qs; i < r->qe; ++i) {
+		uint8_t c = seq_nt4_table[(uint8_t)seq[i]];
+		if (!r->rev) qseq[i - r->qs] = c;
+		else qseq[r->qe - 1 - i] = c < 4 ? 3 - c : 4;
+	}
+
+	// qoff и toff отсчитывают пройденные основания рида и хромосомы. Вставка
+	// сдвигает только qoff, удаление сдвигает только toff.
+	r->blen = r->mlen = 0, p->n_ambi = 0, r->is_spliced = 0;
+	for (k = 0; k < p->n_cigar; ++k) {
+		uint32_t j, op = p->cigar[k] & 0xf, len = p->cigar[k] >> 4;
+		if (op == MM_CIGAR_MATCH || op == MM_CIGAR_EQ_MATCH || op == MM_CIGAR_X_MISMATCH) {
+			for (j = 0; j < len; ++j) {
+				uint8_t q = qseq[qoff + j], t = tseq[toff + j];
+				if (q >= 4 || t >= 4) ++p->n_ambi;
+				else {
+					++r->blen;
+					r->mlen += q == t;
+				}
+			}
+			qoff += len, toff += len;
+			op = MM_CIGAR_MATCH;
+		} else if (op == MM_CIGAR_INS || op == MM_CIGAR_DEL) {
+			const uint8_t *bases = op == MM_CIGAR_INS ? qseq + qoff : tseq + toff;
+			for (j = 0; j < len; ++j) {
+				if (bases[j] >= 4) ++p->n_ambi;
+				else ++r->blen;
+			}
+			if (op == MM_CIGAR_INS) qoff += len;
+			else toff += len;
+		} else if (op == MM_CIGAR_N_SKIP) {
+			toff += len, r->is_spliced = 1;
+		}
+		// Прежние = и X относятся к контигу. Объединяем их в блоки M,
+		// чтобы ниже заново разделить их на = и X по основаниям хромосомы.
+		if (is_eqx) {
+			uint32_t prev = n_eqx ? p->cigar[n_eqx - 1] : 0;
+			if (op == MM_CIGAR_MATCH && prev && (prev & 0xf) == MM_CIGAR_MATCH && (prev >> 4) + len <= UINT32_MAX >> 4)
+				p->cigar[n_eqx - 1] += len << 4;
+			else p->cigar[n_eqx++] = len << 4 | op;
+		}
+	}
+
+	assert(qoff == r->qe - r->qs && toff == r->re - r->rs);
+	if (is_eqx) {
+		p->n_cigar = n_eqx;
+		mm_update_cigar_eqx(r, qseq, tseq);
+	}
+	kfree(km, qseq);
+	kfree(km, tseq);
 }
 
 void mm_enlarge_cigar(mm_reg1_t *r, uint32_t n_cigar) // TODO: this calls the libc realloc()

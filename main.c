@@ -2,10 +2,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include "bseq.h"
 #include "minimap.h"
 #include "mmpriv.h"
 #include "ketopt.h"
+#include "lift.h"
 
 #ifdef __linux__
 #include <sys/resource.h>
@@ -90,6 +92,14 @@ static ko_longopt_t long_options[] = {
 	{ "dbg-seed-occ",   ko_no_argument,       501 },
     { "vcf-file-with-variants",ko_required_argument, 700 },
     { "parse-haplotype",ko_no_argument,       701 },
+#ifdef MM_HAVE_LEVIOSAM
+	// ketopt возвращает эти номера в цикле разбора аргументов.
+	// Без поддержки LevioSAM2 параметры переноса отсутствуют в таблице.
+	{ "lift-chain",     ko_required_argument, 702 },
+	{ "lift-gap",       ko_required_argument, 703 },
+	{ "lift-unmapped",  ko_required_argument, 704 },
+	{ "lift-realign",   ko_no_argument,       705 },
+#endif
 	{ "help",           ko_no_argument,       'h' },
 	{ "max-intron-len", ko_required_argument, 'G' },
 	{ "version",        ko_no_argument,       'V' },
@@ -138,6 +148,9 @@ int main(int argc, char *argv[])
 	mm_mapopt_t opt;
 	mm_idxopt_t ipt;
 	int i, c, n_threads = 3, n_parts, old_best_n = -1;
+#ifdef MM_HAVE_LEVIOSAM
+	int lift_realign = 0;
+#endif
 	char *vcf_with_variants = 0;
 	float spsc_scale = 0.7f;
 	char *fnw = 0, *rg = 0, *fn_bed_junc = 0, *fn_bed_jump = 0, *fn_bed_pass1 = 0, *fn_spsc = 0, *s, *alt_list = 0;
@@ -269,6 +282,31 @@ int main(int argc, char *argv[])
 		else if (c == 358 || c == 364) opt.junc_pen = atoi(o.arg); // --junc-pen or --spsc0
         else if (c == 700) vcf_with_variants = o.arg; // --vcf-file-with-variants
         else if (c == 701) ipt.flag |= MM_PARSE_HT;  // --parse-haplotype
+#ifdef MM_HAVE_LEVIOSAM
+		// Здесь сохраняем путь. Для чтения chain понадобится индекс с именами последовательностей.
+		else if (c == 702) opt.lift_chain = o.arg;
+		else if (c == 703) {
+			long gap;
+			// Проверяем диапазон от 0 до INT_MAX и отбрасываем строки с лишними символами после числа.
+			errno = 0;
+			gap = strtol(o.arg, &s, 10);
+			if (errno || s == o.arg || *s || gap < 0 || gap > INT_MAX) {
+				fprintf(stderr, "[ERROR] --lift-gap requires a nonnegative integer\n");
+				return 1;
+			}
+			opt.lift_gap = (int)gap;
+		} else if (c == 704) {
+			// При отказе переноса можно сохранить исходный хит, пометить рид
+			// как невыровненный или удалить непереносимый хит.
+			if (strcmp(o.arg, "keep") == 0) opt.lift_unmapped = MM_LIFT_KEEP;
+			else if (strcmp(o.arg, "unmap") == 0) opt.lift_unmapped = MM_LIFT_UNMAP;
+			else if (strcmp(o.arg, "drop") == 0) opt.lift_unmapped = MM_LIFT_DROP;
+			else {
+				fprintf(stderr, "[ERROR] --lift-unmapped requires keep, unmap or drop\n");
+				return 1;
+			}
+		} else if (c == 705) lift_realign = 1;
+#endif
 		else if (c == 330) {
 			fprintf(stderr, "[WARNING] \033[1;31m --lj-min-ratio has been deprecated.\033[0m\n");
 		} else if (c == 313) { // --sr
@@ -406,6 +444,12 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    --ds         output the ds tag, which is an extension to cs\n");
 		fprintf(fp_help, "    --MD         output the MD tag\n");
 		fprintf(fp_help, "    --eqx        write =/X CIGAR operators\n");
+#ifdef MM_HAVE_LEVIOSAM
+		fprintf(fp_help, "    --lift-chain FILE  project short DNA reads with LevioSAM2 (-ax sr)\n");
+		fprintf(fp_help, "    --lift-gap INT     maximum chain gap [%d]\n", opt.lift_gap);
+		fprintf(fp_help, "    --lift-unmapped keep|unmap|drop  handle unliftable alignments [unmap]\n");
+		fprintf(fp_help, "    --lift-realign     reserved for post-lift realignment\n");
+#endif
 		fprintf(fp_help, "    -Y           use soft clipping for supplementary alignments\n");
 		fprintf(fp_help, "    -y           copy FASTA/Q comments to output SAM\n");
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
@@ -429,6 +473,23 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "[ERROR] incorrect input: in the sr mode, please specify no more than two query files.\n");
 		return 1;
 	}
+#ifdef MM_HAVE_LEVIOSAM
+	// Адаптер рассчитан на короткие ДНК-риды с выводом SAM и единым индексом.
+	if (opt.lift_chain && (!(opt.flag & MM_F_SR) || (opt.flag & (MM_F_SPLICE | MM_F_SR_RNA)))) {
+		fprintf(stderr, "[ERROR] --lift-chain requires short DNA reads (-ax sr)\n");
+		return 1;
+	}
+	if (lift_realign && mm_verbose >= 2)
+		fprintf(stderr, "[WARNING] --lift-realign is reserved and has no effect\n");
+	if (opt.lift_chain && (!(opt.flag & MM_F_OUT_SAM) || argc - o.ind < 2 || (opt.flag & MM_F_OUT_JUNC))) {
+		fprintf(stderr, "[ERROR] --lift-chain requires mapping reads with SAM output (-a)\n");
+		return 1;
+	}
+	if (opt.lift_chain && (opt.split_prefix || fn_bed_jump || fn_bed_pass1)) {
+		fprintf(stderr, "[ERROR] --lift-chain is incompatible with --split-prefix and junction-guided jump splitting\n");
+		return 1;
+	}
+#endif
 	idx_rdr = mm_idx_reader_open(argv[o.ind], &ipt, fnw);
 	if (idx_rdr == 0) {
 		fprintf(stderr, "[ERROR] failed to open file '%s': %s\n", argv[o.ind], strerror(errno));
@@ -443,24 +504,47 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "[WARNING]\033[1;31m `-N 0' reduces alignment accuracy. Please use --secondary=no to suppress secondary alignments.\033[0m\n");
 	while ((mi = mm_idx_reader_read(idx_rdr, n_threads, vcf_with_variants)) != 0) {
 		int ret;
+#ifdef MM_HAVE_LEVIOSAM
+		mm_lift_t *lift = 0;
+#endif
 		if ((opt.flag & MM_F_CIGAR) && (mi->flag & MM_I_NO_SEQ)) {
 			fprintf(stderr, "[ERROR] the prebuilt index doesn't contain sequences.\n");
 			mm_idx_destroy(mi);
 			mm_idx_reader_close(idx_rdr);
 			return 1;
 		}
+#ifdef MM_HAVE_LEVIOSAM
+		if (opt.lift_chain) {
+			// Строим общую для всех потоков карту до вывода @SQ. По ней определяем,
+			// какие последовательности останутся в заголовке SAM после переноса.
+			if (idx_rdr->n_parts != 1 || !mm_idx_reader_eof(idx_rdr))
+				fprintf(stderr, "[ERROR] --lift-chain does not support a multi-part index\n");
+			else if ((mi->flag & MM_I_NO_NAME) || mm_idx_index_name(mi) != 0)
+				fprintf(stderr, "[ERROR] --lift-chain requires an index with unique sequence names\n");
+			else lift = mm_lift_load(opt.lift_chain, mi, opt.lift_gap);
+			if (!lift) {
+				mm_idx_destroy(mi);
+				mm_idx_reader_close(idx_rdr);
+				return 1;
+			}
+			opt.lift = lift;
+		}
+#endif
 		if ((opt.flag & MM_F_OUT_SAM) && idx_rdr->n_parts == 1) {
 			if (mm_idx_reader_eof(idx_rdr)) {
 				if (opt.split_prefix == 0)
-					ret = mm_write_sam_hdr(mi, rg, MM_VERSION, argc, argv);
+					ret = mm_write_sam_hdr(mi, rg, MM_VERSION, argc, argv, &opt);
 				else
-					ret = mm_write_sam_hdr(0, rg, MM_VERSION, argc, argv);
+					ret = mm_write_sam_hdr(0, rg, MM_VERSION, argc, argv, &opt);
 			} else {
-				ret = mm_write_sam_hdr(0, rg, MM_VERSION, argc, argv);
+				ret = mm_write_sam_hdr(0, rg, MM_VERSION, argc, argv, &opt);
 				if (opt.split_prefix == 0 && mm_verbose >= 2)
 					fprintf(stderr, "[WARNING]\033[1;31m For a multi-part index, no @SQ lines will be outputted. Please use --split-prefix.\033[0m\n");
 			}
 			if (ret != 0) {
+#ifdef MM_HAVE_LEVIOSAM
+				mm_lift_destroy(lift);
+#endif
 				mm_idx_destroy(mi);
 				mm_idx_reader_close(idx_rdr);
 				return 1;
@@ -505,6 +589,10 @@ int main(int argc, char *argv[])
 		} else {
 			ret = mm_map_file_frag(mi, argc - (o.ind + 1), (const char**)&argv[o.ind + 1], &opt, n_threads);
 		}
+#ifdef MM_HAVE_LEVIOSAM
+		mm_lift_destroy(lift);
+		opt.lift = 0;
+#endif
 		mm_idx_destroy(mi);
 		if (ret < 0) {
 			fprintf(stderr, "ERROR: failed to map the query file\n");
@@ -513,6 +601,12 @@ int main(int argc, char *argv[])
 	}
 	n_parts = idx_rdr->n_parts;
 	mm_idx_reader_close(idx_rdr);
+#ifdef MM_HAVE_LEVIOSAM
+	if (opt.lift_chain && n_parts == 0) {
+		fprintf(stderr, "[ERROR] --lift-chain requires a readable mapping index\n");
+		return 1;
+	}
+#endif
 
 	if (opt.split_prefix)
 		mm_split_merge(argc - (o.ind + 1), (const char**)&argv[o.ind + 1], &opt, n_parts);
